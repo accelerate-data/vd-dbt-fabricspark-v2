@@ -73,6 +73,14 @@ class FabricSparkCredentials(Credentials):
     poll_wait: int = 10  # seconds between polls for session start
     poll_statement_wait: float = 0.5  # seconds between polls for statement result
 
+    # Fork: external_token auth — generic HTTP token-broker
+    external_token_url: Optional[str] = None
+    external_token_method: str = "GET"
+    external_token_params: Optional[Dict[str, str]] = None
+    external_token_headers: Optional[Dict[str, str]] = None
+    external_token_response_path: str = "access_token"
+    external_token_expires_in_path: str = "expires_in"
+
     def __repr__(self) -> str:
         """Mask sensitive fields in repr to prevent credential leakage in logs/tracebacks."""
         return (

@@ -185,6 +185,101 @@ def get_default_access_token(credentials: FabricSparkCredentials) -> AccessToken
     return accessToken
 
 
+def _walk_json_path(data: Any, path: str) -> Any:
+    """Walk a dotted JSON path through nested dicts. Returns None if any
+    segment is missing or a non-dict is encountered before the end.
+
+    >>> _walk_json_path({"a": {"b": 1}}, "a.b")
+    1
+    >>> _walk_json_path({"a": {"b": 1}}, "a.c") is None
+    True
+    """
+    cur = data
+    for part in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(part)
+        if cur is None:
+            return None
+    return cur
+
+
+def get_external_access_token(credentials: FabricSparkCredentials) -> AccessToken:
+    """Fetch an access token from a user-configured HTTP endpoint.
+
+    Generic "token broker" auth: the adapter calls an external HTTP service
+    (typically a local OAuth helper running on the developer's machine) which
+    returns a JSON document containing the bearer token.
+
+    Profile fields:
+      external_token_url            (required) — endpoint URL
+      external_token_method         (default 'GET')
+      external_token_params         (optional dict) — query params
+      external_token_headers        (optional dict) — request headers
+      external_token_response_path  (default 'access_token') — dotted path
+                                    into the JSON response, e.g.
+                                    ``data.access_token``
+      external_token_expires_in_path (default 'expires_in') — dotted path
+                                    to the lifetime in seconds; 3600 if
+                                    missing in the response.
+
+    The Fabric API scope is added to ``external_token_params`` under key
+    ``scope`` automatically (callers can override by setting it explicitly).
+    """
+    url = credentials.external_token_url
+    if not url:
+        raise DbtRuntimeError(
+            "authentication=external_token requires "
+            "external_token_url to be set in the profile."
+        )
+
+    method = (credentials.external_token_method or "GET").upper()
+    params = dict(credentials.external_token_params or {})
+    params.setdefault("scope", AZURE_CREDENTIAL_SCOPE)
+    headers = dict(credentials.external_token_headers or {})
+    token_path = credentials.external_token_response_path or "access_token"
+    expires_path = credentials.external_token_expires_in_path or "expires_in"
+
+    try:
+        resp = requests.request(method, url, params=params, headers=headers, timeout=10)
+    except (
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+    ) as e:
+        raise DbtRuntimeError(
+            f"external_token: could not reach token endpoint at {url}: {e}"
+        ) from e
+
+    if resp.status_code >= 400:
+        raise DbtRuntimeError(
+            f"external_token: token endpoint returned HTTP {resp.status_code}: "
+            f"{resp.text[:200]}"
+        )
+
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise DbtRuntimeError(
+            f"external_token: response is not valid JSON: {resp.text[:200]}"
+        ) from e
+
+    token = _walk_json_path(data, token_path)
+    if not token or not isinstance(token, str):
+        raise DbtRuntimeError(
+            f"external_token: response missing token at path "
+            f"'{token_path}'. Top-level keys: "
+            f"{list(data.keys()) if isinstance(data, dict) else 'non-dict'}"
+        )
+
+    expires_in = _walk_json_path(data, expires_path)
+    try:
+        expires_in_int = int(expires_in) if expires_in is not None else 3600
+    except (TypeError, ValueError):
+        expires_in_int = 3600
+
+    return AccessToken(token=token, expires_on=int(time.time()) + expires_in_int)
+
+
 def get_fabric_notebook_access_token(credentials: FabricSparkCredentials) -> AccessToken:
     """
     Get an Azure access token using notebookutils.
@@ -250,6 +345,12 @@ def get_headers(credentials: FabricSparkCredentials, tokenPrint: bool = False) -
             ):
                 logger.info("Using Fabric Notebook auth")
                 accessToken = get_fabric_notebook_access_token(credentials)
+            elif (
+                credentials.authentication
+                and credentials.authentication.lower() == "external_token"
+            ):
+                logger.info("Using external_token auth")
+                accessToken = get_external_access_token(credentials)
             else:
                 logger.info("Using SPN auth")
                 accessToken = get_sp_access_token(credentials)
